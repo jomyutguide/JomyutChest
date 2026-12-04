@@ -23,3 +23,31 @@
 
 - อย่าเข้าถึงบัญชีหรือข้อมูลของคนอื่น ใช้บัญชีของตัวเองทดสอบ
 - อย่าทดสอบด้วยปริมาณคำขอที่กระทบผู้ใช้คนอื่น
+
+---
+
+# Reporting security issues (English)
+
+Thank you for helping us check. If you find something you believe is a vulnerability in the app or in the jomyutguide.com website
+
+- Email jomyutguide@gmail.com with a subject starting with `[security]`
+- Tell us what you found, how to reproduce it, and what it affects. A short sample request or code snippet helps a lot
+- Please do not open a public issue until it is fixed. We will reply within 7 days
+
+## Scope
+
+In scope
+- The app doing something the README says it does not do (reading other apps' screens, sending data elsewhere, storing the password)
+- Any way for an account to see data beyond its own access, through the app or through the app's door on the website
+- Any way for an unsigned or wrongly signed request to pass the app's door
+- Any secret value that has leaked into this repo
+
+Out of scope
+- Taking the APK apart to extract the request signing key. We know this is possible and say so in the README. Real access is controlled on the website by the account
+- A member writing down data they already have access to
+- Flooding the website to take it down. Please do not test this on the live site
+
+## Please do not
+
+- Access other people's accounts or data. Use your own account for testing
+- Test with a volume of requests that affects other users
