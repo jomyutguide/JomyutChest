@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <vector android:width="48dp" android:height="48dp"
+            android:viewportWidth="700" android:viewportHeight="700">
+            <group android:translateX="-150" android:translateY="-148">
+                <path android:fillColor="#9CDFFF"
+                    android:pathData="M170,437 Q150,437 150,417 V352 C150,280 195,245 270,237 Q500,213 730,237 C805,245 850,280 850,352 V417 Q850,437 830,437 Z" />
+                <path android:fillColor="#9CDFFF"
+                    android:pathData="M190,497 H810 Q830,497 830,517 V699 Q830,771 758,771 H242 Q170,771 170,699 V517 Q170,497 190,497 Z" />
+            </group>
+        </vector>
+    </item>
+    <item>
+        <bitmap android:src="@drawable/jomyut_chest_badge"
+            android:gravity="fill" android:filter="true" />
+    </item>
+</layer-list>

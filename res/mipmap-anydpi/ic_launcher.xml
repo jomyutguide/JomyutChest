@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <vector android:width="48dp" android:height="48dp"
+            android:viewportWidth="1000" android:viewportHeight="1000">
+            <path android:fillColor="@color/jomyut_chest_bg"
+                android:pathData="M180,0 H820 Q1000,0 1000,180 V820 Q1000,1000 820,1000 H180 Q0,1000 0,820 V180 Q0,0 180,0 Z" />
+        </vector>
+    </item>
+    <item android:drawable="@drawable/jomyut_chest_art" />
+</layer-list>
