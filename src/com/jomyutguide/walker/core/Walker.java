@@ -235,6 +235,17 @@ public final class Walker {
         return done[i];
     }
 
+    /**
+     * ตั้งเครื่องหมายเก็บแล้วของจุดนี้ตรง ๆ (ใช้ตอนรับของที่ติ๊กไว้จากเครื่องอื่นหรือหน้าเว็บ) คืน true ถ้าค่าเปลี่ยน
+     * ไม่ขยับจุดที่ดูอยู่ และไม่ขยับตำแหน่งล่าสุดของผู้เล่น
+     */
+    public boolean setDone(int i, boolean on) {
+        if (i < 0 || i >= pts.length || done[i] == on) return false;
+        done[i] = on;
+        doneVer++;
+        return true;
+    }
+
     /** ไปดูจุดนี้เลย (เก็บแล้วหรือยังก็ได้) ถ้าจุดอยู่นอกตัวกรอง ตัวกรองกลับเป็นทั้งหมด */
     public boolean goTo(int i) {
         if (i < 0 || i >= pts.length) return false;

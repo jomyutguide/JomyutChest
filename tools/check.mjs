@@ -164,6 +164,44 @@ if (fs.existsSync(gateFile)) {
   requireApp = mod.exports.requireApp
 }
 
+// กติกาคัดคีย์ของเว็บตัวจริง (shared/utils/tick-sync.ts) ให้เว็บจำลองคัดคีย์แบบเดียวกับของจริง
+const tickFile = path.join(path.dirname(gateFile), '..', '..', 'shared', 'utils', 'tick-sync.ts')
+let tickRules = null
+if (fs.existsSync(tickFile)) {
+  const cjs = ts.transpileModule(fs.readFileSync(tickFile, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText
+  const mod = { exports: {} }
+  new Function('exports', 'require', 'module', cjs)(mod.exports, createRequire(import.meta.url), mod)
+  tickRules = mod.exports
+}
+
+/** ที่เก็บเครื่องหมายของเว็บจำลอง: ทำตัวเหมือน syncTicks() ใน Web/server/utils/ticks.ts */
+function tickSync(store, username, j) {
+  const clean = tickRules ? tickRules.cleanTickKeys : (l) => (Array.isArray(l) ? l.filter((k) => typeof k === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(k)) : [])
+  const on = clean(j.on)
+  const off = clean(j.off).filter((k) => !on.includes(k))
+  if (on.length + off.length > (tickRules ? tickRules.TICK_MAX_OPS : 1500)) return null
+  const since = Math.max(0, Math.floor(Number(j.since) || 0))
+  let u = store.get(username)
+  if (!u) store.set(username, (u = { rev: 0, rows: new Map() }))
+  if (on.length || off.length) {
+    u.rev++
+    const put = (k, st) => {
+      const r = u.rows.get(k)
+      if (!r) u.rows.set(k, { st, rev: u.rev })
+      else { if (r.st !== st) r.rev = u.rev; r.st = st }
+    }
+    for (const k of on) put(k, 1)
+    for (const k of off) put(k, 0)
+  }
+  const out = { rev: u.rev, full: since <= 0, on: [], off: [] }
+  for (const [k, r] of u.rows) {
+    if (since <= 0) { if (r.st === 1) out.on.push(k) } else if (r.rev > since) (r.st === 1 ? out.on : out.off).push(k)
+  }
+  return out
+}
+
 const pubJson = fs.readFileSync(path.join(SEED, 'hangzhou.json'), 'utf8')
 const fullJson = fs.readFileSync(path.join(FULL, 'hangzhou.json'), 'utf8')
 const SESS = { 'S-GUILD': { username: 'guildy', role: 'guild' }, 'S-ADMIN': { username: 'twofa', role: 'admin' } }
@@ -171,6 +209,7 @@ const SESS = { 'S-GUILD': { username: 'guildy', role: 'guild' }, 'S-ADMIN': { us
 /** appDoor: มีประตูของแอปไหม · webDoor: ประตูของเว็บตอบไหม (ปิดไว้เพื่อพิสูจน์ว่าแอปไม่ได้แอบใช้ทางสำรอง) */
 function mockServer({ appDoor, webDoor }) {
   let challengeLive = false
+  const ticks = new Map()
   return http.createServer((req, res) => {
     let body = ''
     req.on('data', (d) => (body += d))
@@ -202,6 +241,26 @@ function mockServer({ appDoor, webDoor }) {
         }
         if (urlPath !== '/api/app/city/hangzhou') return err(404, 'ไม่พบเมืองนี้', ev.out)
         return send(200, user ? fullJson : pubJson, [], ev.out)
+      }
+      if (req.method === 'POST' && urlPath === '/api/app/ticks' && appDoor === 'closed') {
+        return err(503, 'ประตูของแอปยังไม่เปิดใช้', { 'x-jmg-app': '1' })
+      }
+      if (req.method === 'POST' && urlPath === '/api/app/ticks' && appDoor) {
+        const ev = { method: 'POST', path: req.url, headers: req.headers, out: {}, req }
+        try {
+          requireApp(ev)
+        } catch (e) {
+          return err(e.statusCode || 500, e.statusMessage || 'พัง', ev.out)
+        }
+        if (!user) return err(401, 'กรุณาเข้าสู่ระบบ', ev.out)
+        const out = tickSync(ticks, user.username, j)
+        return out ? send(200, out, [], ev.out) : err(413, 'ส่งเครื่องหมายมากเกินไปในครั้งเดียว', ev.out)
+      }
+      if (req.method === 'POST' && urlPath === '/api/ticks') {
+        if (!webDoor) return err(410, 'ทดสอบ: ประตูของเว็บถูกปิด')
+        if (!user) return err(401, 'กรุณาเข้าสู่ระบบ')
+        const out = tickSync(ticks, user.username, j)
+        return out ? send(200, out) : err(413, 'ส่งเครื่องหมายมากเกินไปในครั้งเดียว')
       }
       if (req.method === 'GET' && req.url === '/api/auth/me') return send(200, { user, isGuild: !!user })
       if (req.method === 'GET' && req.url.startsWith('/api/city/') && !webDoor) return err(410, 'ทดสอบ: ประตูของเว็บถูกปิด')
@@ -314,6 +373,32 @@ if (!requireApp) {
   const closed = await withServer({ appDoor: 'closed', webDoor: true }, (base) => javaAsync(['appfallback', base, key.toString('base64'), publicCount]))
   if (closed.code !== 0) fail('ทดสอบประตูที่ปิดอยู่ล้ม\n' + closed.out)
   console.log('④ ประตูของแอป: ตัวตรวจลายเซ็นของเว็บ 13 ข้อ · ' + door.out.trim() + ' · ' + fb.out.trim() + ' · ประตูปิด ' + closed.out.trim())
+}
+
+// ⑤ ซิงก์เครื่องหมายเก็บแล้วกับบัญชี ผ่านเครือข่ายจริงกับเว็บจำลอง (ตรรกะล้วนอยู่ในขั้น unit แล้ว)
+{
+  const crypto = await import('node:crypto')
+  const key = crypto.randomBytes(32)
+  const run = async (what, opts, args) => {
+    const r = await withServer(opts, (base) => javaAsync(['ticks', base, ...args]))
+    if (r.code !== 0) fail('ทดสอบซิงก์ล้ม (' + what + ')\n' + r.out)
+    return r.out.trim()
+  }
+  const parts = []
+  // แอปที่ไม่มีกุญแจ (build เอง) ใช้ทางของหน้าเว็บ
+  parts.push('ทางของเว็บ ' + (await run('ไม่มีกุญแจ', { appDoor: false, webDoor: true }, ['-', 'web'])))
+  if (requireApp) {
+    process.env.NUXT_APP_KEY = key.toString('base64')
+    process.env.NUXT_APP_MIN = '2'
+    // ประตูของแอป: ทางของเว็บถูกปิดไว้ ถ้าแอปแอบใช้ทางนั้นจะล้ม
+    parts.push('ประตูของแอป ' + (await run('ประตูของแอป', { appDoor: true, webDoor: false }, [key.toString('base64'), 'door'])))
+    // เว็บที่ยังไม่มีประตูซิงก์ของแอป หรือประตูปิดอยู่ (503): ตกไปใช้ทางของเว็บ
+    await run('เว็บยังไม่มีประตู', { appDoor: false, webDoor: true }, [key.toString('base64'), 'web'])
+    await run('ประตูปิด', { appDoor: 'closed', webDoor: true }, [key.toString('base64'), 'web'])
+    parts.push('ทางสำรอง 2 แบบ')
+  }
+  console.log('⑤ ซิงก์เครื่องหมาย: ' + parts.join(' · ') + (tickRules ? '' : ' (ไม่มีซอร์สของเว็บ ใช้กติกาคัดคีย์สำรอง)'))
+  console.log('   ' + java(['tickbench']).trim())
 }
 
 console.log('APP-CHECK ผ่าน')

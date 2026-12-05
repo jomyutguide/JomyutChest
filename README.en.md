@@ -7,7 +7,7 @@ A small round button floats over the game and shows the coordinates of the next 
 
 This source is public so that anyone can check what the app does with your device and your account.
 
-Current version 1.6.1
+Current version 1.7.0
 
 ## Download
 
@@ -20,14 +20,23 @@ Current version 1.6.1
 - It shows its own small window on top of the screen. It does not read other apps' screens, does not tap anything for the player, and does not touch the game.
 - It connects to `jomyutguide.com` only, over HTTPS only. No ads, no analytics, no third-party libraries.
 - You can sign in with your website account (optional). The password is sent to the website once at sign-in and is never stored on the device. Only the session value issued by the website is stored.
-- Progress (which points you have collected) stays on the device and is not sent anywhere.
+- Progress (which points you have collected) is kept on the device. It is also saved to your website account only if you sign in and choose to turn on sync yourself (version 1.7.0 and later, see the next section).
 - It does not run in the background, except to keep the floating button alive while you have turned it on.
+
+### Syncing collected marks with your account (optional, version 1.7.0 and later)
+
+- It is off until you sign in and choose to turn it on. The app asks once after sign-in, and you can turn it off any time from the Account button.
+- What is sent to the website: only the codes of the points you marked or unmarked, such as `hangzhou-gp-12`, and the last revision number this device received. No player position, nothing about the device.
+- It is stored with your website account and shared with the website's exploration pages. Mark a point in the app and the website shows it, and the other way round.
+- Marks that were on the device before you turned sync on are kept and merged with the account. Turning sync off keeps everything on the device.
+- When you mark a point the app saves it on the device right away, as before. Sending happens later on a background thread, and marking works without a connection.
+- The code is in `core/TickSync.java` (rules), `core/TickEngine.java` (steps) and `Api.ticks()` (the request).
 
 The app asks for 5 permissions, listed in `AndroidManifest.xml`
 
 | Permission | Used for |
 |---|---|
-| INTERNET | Fetching point data from the website, and signing in |
+| INTERNET | Fetching point data from the website, signing in, and syncing collected marks when you turn it on |
 | SYSTEM_ALERT_WINDOW | Showing the floating button over the game |
 | FOREGROUND_SERVICE, FOREGROUND_SERVICE_SPECIAL_USE | Keeping the floating button alive while you switch to the game |
 | POST_NOTIFICATIONS | A notification that the floating button is running, with a button to close it |

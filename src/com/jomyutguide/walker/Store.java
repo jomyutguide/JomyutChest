@@ -4,10 +4,13 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import com.jomyutguide.walker.core.Api;
 import com.jomyutguide.walker.core.CityData;
 import com.jomyutguide.walker.core.L;
+import com.jomyutguide.walker.core.TickEngine;
+import com.jomyutguide.walker.core.TickSync;
 import com.jomyutguide.walker.core.Transform;
 import com.jomyutguide.walker.core.Walker;
 
@@ -24,9 +27,17 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 
 /**
  * ของกลางของแอป: รายชื่อเมือง ข้อมูลจุด ความคืบหน้า สถานะล็อกอิน
@@ -92,9 +103,47 @@ final class Store {
     private List<String> foreignDone = new ArrayList<String>();
     private boolean sessionChecked;
 
+    // ───────── ซิงก์เครื่องหมายเก็บแล้วกับบัญชี (รุ่น 1.7.0) ช่องทั้งหมดนี้แตะบนเธรดหน้าจอเท่านั้น ─────────
+
+    /** ตัวเลือกของผู้ใช้ (ช่อง sy ในเครื่อง): ยังไม่ได้เลือก เปิด ปิด */
+    static final int SYNC_ASK = 0, SYNC_ON = 1, SYNC_OFF = 2;
+    /** รอหลังติ๊กครั้งสุดท้ายก่อนส่ง (ติ๊กรัว ๆ รวมเป็นคำขอเดียว) กับช้าสุดที่ยอมรอเมื่อติ๊กต่อเนื่องไม่หยุด */
+    private static final long FLUSH_MS = 2000, FLUSH_MAX_MS = 10000;
+    /** กลับมาที่แอปหลังซิงก์ล่าสุดนานกว่านี้ = ดึงของที่ติ๊กไว้จากเครื่องอื่นหรือหน้าเว็บ */
+    private static final long REPULL_MS = 60000;
+    /** คิวกับเลขรอบของตัวซิงก์ แยกไฟล์จากความคืบหน้า ไฟล์เล็ก เขียนทุกครั้งที่ติ๊กได้โดยไม่หน่วง */
+    private final SharedPreferences syncPrefs;
+    private final TickEngine sync;
+    /** เธรดของการซิงก์ แยกจากเธรดโหลดข้อมูลเมือง เน็ตช้าตอนซิงก์จึงไม่ทำให้การเปิดเมืองรอ */
+    private final ExecutorService syncIo = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        public Thread newThread(final Runnable r) {
+            Thread t = new Thread(new Runnable() {
+                public void run() {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                    r.run();
+                }
+            }, "tick-sync");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+    /** กำลังเอาของจากเว็บมาใส่เครื่อง การบันทึกรอบนี้ไม่ใช่การกดของผู้ใช้ ห้ามจดลงคิวส่งกลับ */
+    private boolean applyingRemote;
+    private boolean syncBusy, syncStopped, citiesDirty;
+    private int syncError, syncFails;
+    private long syncFirstQueued, syncBackoffUntil, syncLast;
+    private List<String> cityIdList;
+    private final Runnable syncTick = new Runnable() {
+        public void run() {
+            startSync();
+        }
+    };
+
     private Store(Context app) {
         this.app = app;
         this.prefs = app.getSharedPreferences("walker", Context.MODE_PRIVATE);
+        this.syncPrefs = app.getSharedPreferences("sync", Context.MODE_PRIVATE);
+        this.sync = new TickEngine(new SyncHost(), syncPrefs.getString("u", null), syncPrefs.getLong("since", 0), syncPrefs.getString("p", null));
         // ภาษาของแอป: ผู้ใช้เลือกเอง จำไว้ในเครื่อง เริ่มต้นเป็นไทยเหมือนเว็บ (ไม่ตามภาษาของเครื่อง)
         L.set(prefs.getInt("lang", L.TH));
         api.session = prefs.getString("session", null);
@@ -215,12 +264,22 @@ final class Store {
     void setLogin(String username, String role) {
         prefs.edit().putString("session", api.session).putString("username", username).putString("role", role).apply();
         purgeCaches();
+        // บัญชีเปลี่ยนเป็นอีกคน: ถามเรื่องซิงก์ใหม่ ไม่เอาเครื่องหมายบนเครื่องนี้ไปรวมกับบัญชีใหม่โดยที่เจ้าของบัญชีไม่ได้เลือก
+        String was = sync.user();
+        if (syncMode() == SYNC_ON && was != null && username != null && !was.equals(username)) prefs.edit().putInt("sy", SYNC_ASK).apply();
+        syncStopped = false;
+        syncError = 0;
+        syncFails = 0;
+        syncBackoffUntil = 0;
+        syncSoon(800);
     }
 
     void clearLogin() {
         api.session = null;
         prefs.edit().remove("session").remove("username").remove("role").apply();
         purgeCaches();
+        // คิวที่ยังไม่ได้ส่งเก็บไว้ กลับมาล็อกอินบัญชีเดิมแล้วส่งต่อ (เครื่องหมายในเครื่องไม่หายอยู่แล้ว)
+        main.removeCallbacks(syncTick);
     }
 
     /** ลบข้อมูลจุดที่ดึงมาตามสิทธิ์เดิมทิ้ง (ความคืบหน้าไม่หาย เพราะจำด้วยคีย์ของจุด) */
@@ -326,11 +385,7 @@ final class Store {
     CityData fetch(String id) throws IOException {
         String as = fetchAs();
         int lang = L.get();
-        if (!keyReady) {
-            // กุญแจเซ็นคำขอคิดจากใบรับรองของ APK (อ่านแพ็กเกจ + แฮช) ทำตรงนี้บนเธรดเบื้องหลัง ครั้งแรกที่ต้องใช้ ไม่ถ่วงตอนเปิดแอป
-            api.appKey = AppKey.derive(app);
-            keyReady = true;
-        }
+        ensureKey();
         String json = api.city(id, lang);
         CityData c;
         try {
@@ -366,6 +421,14 @@ final class Store {
         return c;
     }
 
+    /** ใช้ร่วมกันสองเธรด (โหลดข้อมูลเมือง กับซิงก์) */
+    private synchronized void ensureKey() {
+        if (keyReady) return;
+        // กุญแจเซ็นคำขอคิดจากใบรับรองของ APK (อ่านแพ็กเกจ + แฮช) ทำตรงนี้บนเธรดเบื้องหลัง ครั้งแรกที่ต้องใช้ ไม่ถ่วงตอนเปิดแอป
+        api.appKey = AppKey.derive(app);
+        keyReady = true;
+    }
+
     // ───────── ความคืบหน้า ─────────
 
     private static List<String> split(String s) {
@@ -373,7 +436,7 @@ final class Store {
         return Arrays.asList(s.split(","));
     }
 
-    private static String joinKeys(List<String> keys) {
+    private static String joinKeys(Collection<String> keys) {
         StringBuilder b = new StringBuilder(keys.size() * 8);
         for (String k : keys) b.append(b.length() > 0 ? "," : "").append(k);
         return b.toString();
@@ -427,8 +490,12 @@ final class Store {
     void resetProgress() {
         Walker w = walker;
         if (w == null) return;
-        prefs.edit().remove("d:" + w.city.id + (w.city.collectMode ? COL : "")).apply();
-        foreignDone.clear();
+        if (!syncQueues()) {
+            prefs.edit().remove("d:" + w.city.id + (w.city.collectMode ? COL : "")).apply();
+            foreignDone.clear();
+        }
+        // เปิดซิงก์อยู่: ล้างเฉพาะจุดที่เห็นในแอป การบันทึกข้างล่างจดเป็นรายการเอาออกแล้วส่งไปเว็บ
+        // เครื่องหมายของสิ่งที่แอปไม่ได้โชว์ (ของหน้าเว็บ หรือจุดที่บัญชีนี้ยังไม่เห็น) ยังอยู่กับบัญชี จึงเก็บไว้ในเครื่องเหมือนเดิม
         w.reset();
         changed();
     }
@@ -442,7 +509,13 @@ final class Store {
             e = prefs.edit();
             List<String> done = new ArrayList<String>(w.doneKeys());
             if (w == walker) done.addAll(foreignDone);
-            e.putString("d:" + id, joinKeys(done));
+            String joined = joinKeys(done);
+            // เทียบกับที่บันทึกไว้ก่อนหน้า = สิ่งที่ผู้ใช้เพิ่งติ๊กหรือเอาออก จดลงคิวไว้ส่งทีหลัง (ไม่แตะเครือข่ายตรงนี้)
+            if (w == walker && !applyingRemote) {
+                String before = prefs.getString("d:" + id, null);
+                if (!joined.equals(before == null ? "" : before)) queueDiff(w.city.id, col, before, done);
+            }
+            e.putString("d:" + id, joined);
             e.putString("n:" + id, w.doneAll() + "/" + w.size() + "/" + w.city.fetchedAs);
         }
         String cur = w.curKey(), ref = w.refKey();
@@ -535,5 +608,351 @@ final class Store {
 
     void forgetLast() {
         prefs.edit().remove("last").apply();
+    }
+
+    // ═════════ ซิงก์เครื่องหมายเก็บแล้วกับบัญชี ═════════
+    //
+    // เจ้าของสั่ง 4 ธ.ค. 2026: "คนที่ติ๊กค้างอยู่ตอนนี้ต้องไม่หาย" และ "ตอนติ๊กต้องเร็ว smooth ไม่รู้สึกช้าหรือหน่วง หรือมีผลกระทบใด ๆ"
+    //   · ติ๊ก = บันทึกลงเครื่องทันทีเหมือนเดิม (save) แล้วจดลงคิว การส่งเกิดทีหลังบนเธรดของตัวซิงก์ ไม่มีจุดไหนที่การกดรอเครือข่าย
+    //   · ซิงก์ครั้งแรก = รวมของสองฝั่ง ของในเครื่องถูกส่งขึ้นทั้งหมด ไม่มีการลบ (กติกาใน TickSync ขั้นตอนใน TickEngine)
+    //   · ของในเครื่องหายได้ทางเดียว คือเว็บบอกว่าคีย์นั้นถูกเอาออกจากอีกเครื่อง
+    //   · ปิดซิงก์หรือไม่ล็อกอิน = ทุกอย่างอยู่ในเครื่องอย่างเดียวเหมือนรุ่นก่อน
+
+    int syncMode() {
+        return prefs.getInt("sy", SYNC_ASK);
+    }
+
+    /** ส่งและรับได้ตอนนี้ไหม: ผู้ใช้เปิดไว้ ล็อกอินอยู่ และไม่ได้หยุดเพราะข้อผิดพลาดที่ลองใหม่เองไม่ได้ */
+    boolean syncActive() {
+        return syncMode() == SYNC_ON && loggedIn() && !syncStopped;
+    }
+
+    /** ต้องจดสิ่งที่ผู้ใช้เปลี่ยนลงคิวไหม: เปิดซิงก์อยู่ และกำลังล็อกอินหรือเครื่องนี้เคยซิงก์กับบัญชีมาก่อน (ออกจากระบบชั่วคราวก็ยังจด) */
+    private boolean syncQueues() {
+        return syncMode() == SYNC_ON && (loggedIn() || sync.user() != null);
+    }
+
+    boolean syncBusy() {
+        return syncBusy;
+    }
+
+    /** ผลของรอบล่าสุด ค่าของ TickEngine (OK NET RATE AUTH FULL OLD) */
+    int syncError() {
+        return syncError;
+    }
+
+    /** เวลาที่ซิงก์สำเร็จล่าสุดของรอบที่เปิดแอปนี้ (0 = ยังไม่เคย) */
+    long syncLast() {
+        return syncLast;
+    }
+
+    int syncPending() {
+        return sync.pending();
+    }
+
+    /** ผู้ใช้เลือกเปิดหรือปิดซิงก์ (หน้าบัญชี หรือคำถามหลังล็อกอิน) */
+    void setSyncMode(int mode) {
+        prefs.edit().putInt("sy", mode).apply();
+        main.removeCallbacks(syncTick);
+        syncStopped = false;
+        syncError = 0;
+        syncFails = 0;
+        syncBackoffUntil = 0;
+        syncFirstQueued = 0;
+        // เปิด (ครั้งแรกหรือเปิดใหม่) = รวมของสองฝั่งอีกรอบ · ปิด = ทิ้งคิว เลิกจด ของในเครื่องกับของบนบัญชีไม่ถูกแตะ
+        sync.forget(true);
+        syncPrefs.edit().clear().apply();
+        if (mode == SYNC_ON) syncSoon(0);
+    }
+
+    /** ปุ่ม ซิงก์ตอนนี้: ลองใหม่ทันทีแม้เพิ่งล้มไป */
+    void syncNow() {
+        syncStopped = false;
+        syncError = 0;
+        syncFails = 0;
+        syncBackoffUntil = 0;
+        syncSoon(0);
+    }
+
+    /** กลับมาที่แอป: มีคิวค้าง หรือไม่ได้ซิงก์มาสักพัก = ซิงก์ (ได้ของที่ติ๊กไว้จากหน้าเว็บหรือเครื่องอื่น) */
+    void syncWake() {
+        if (!syncActive() || syncBusy) return;
+        if (sync.pending() > 0 || syncLast == 0 || System.currentTimeMillis() - syncLast > REPULL_MS) syncSoon(600);
+    }
+
+    /** กำลังออกจากแอป: มีคิวค้างก็ส่งเลย ไม่รอครบเวลา (ส่งไม่ทันก็ไม่หาย คิวอยู่ในเครื่อง เปิดแอปครั้งหน้าส่งต่อ) */
+    void syncFlush() {
+        if (syncActive() && !syncBusy && sync.pending() > 0) syncSoon(0);
+    }
+
+    /** หน้าเลือกเมืองควรวาดใหม่ไหม (ตัวเลขของเมืองเปลี่ยนเพราะของจากเว็บ) ถามแล้วล้างธง */
+    boolean takeCitiesDirty() {
+        boolean d = citiesDirty;
+        citiesDirty = false;
+        return d;
+    }
+
+    private void syncSoon(long ms) {
+        if (!syncActive()) return;
+        long now = SystemClock.uptimeMillis();
+        if (syncFirstQueued == 0) syncFirstQueued = now;
+        long wait = Math.max(0, Math.max(Math.min(ms, syncFirstQueued + FLUSH_MAX_MS - now), syncBackoffUntil - now));
+        main.removeCallbacks(syncTick);
+        main.postDelayed(syncTick, wait);
+    }
+
+    private void startSync() {
+        if (!syncActive() || syncBusy) return;
+        final String account = username();
+        cityIds(); // เตรียมรายชื่อเมืองไว้บนเธรดนี้ เธรดของตัวซิงก์แค่อ่าน
+        syncBusy = true;
+        syncFirstQueued = 0;
+        syncIo.execute(new Runnable() {
+            public void run() {
+                int r;
+                try {
+                    ensureKey();
+                    r = sync.run(account);
+                } catch (RuntimeException e) {
+                    r = TickEngine.NET;
+                }
+                final int res = r;
+                ui(new Runnable() {
+                    public void run() {
+                        syncDone(res);
+                    }
+                });
+            }
+        });
+    }
+
+    private void syncDone(int res) {
+        syncBusy = false;
+        syncError = res;
+        long now = SystemClock.uptimeMillis();
+        if (res == TickEngine.OK) {
+            syncLast = System.currentTimeMillis();
+            syncFails = 0;
+        } else if (res == TickEngine.NET || res == TickEngine.RATE) {
+            // ต่อเว็บไม่ได้: ลองใหม่เองแบบห่างขึ้นเรื่อย ๆ (30 วินาที ถึง 10 นาที) ไม่ยิงถี่จนเปลืองแบตตอนไม่มีเน็ต
+            syncFails = Math.min(syncFails + 1, 6);
+            long wait = res == TickEngine.RATE ? 120000L : Math.min(30000L << (syncFails - 1), 600000L);
+            syncBackoffUntil = now + wait;
+        } else {
+            // session หมดอายุ บัญชีเต็ม หรือแอปเก่าเกิน: หยุดจนกว่าผู้ใช้จะล็อกอินใหม่ กดซิงก์เอง หรือเปิดแอปรอบหน้า
+            syncStopped = true;
+        }
+        if (syncActive() && sync.pending() > 0) syncSoon(FLUSH_MS);
+    }
+
+    /** จดสิ่งที่ผู้ใช้เพิ่งเปลี่ยนของเมืองนี้ลงคิว (เรียกจาก save) งานเบา: เทียบรายการคีย์สองชุดในหน่วยความจำ */
+    private void queueDiff(String cityId, boolean col, String before, List<String> now) {
+        if (!syncQueues()) return;
+        List<String> old = split(before);
+        HashSet<String> a = new HashSet<String>(old), b = new HashSet<String>(now);
+        boolean any = false;
+        for (String k : now) if (!a.contains(k)) any |= sync.queue(TickSync.toServer(cityId, col, k), true);
+        for (String k : old) if (!b.contains(k)) any |= sync.queue(TickSync.toServer(cityId, col, k), false);
+        if (!any) return;
+        syncPrefs.edit().putString("p", sync.pendText()).apply();
+        syncSoon(FLUSH_MS);
+    }
+
+    private List<String> cityIds() {
+        if (cityIdList == null) {
+            List<String> ids = new ArrayList<String>();
+            for (CityInfo c : cities()) ids.add(c.id);
+            cityIdList = ids;
+        }
+        return cityIdList;
+    }
+
+    /** คีย์ของจุดที่แอปโชว์ได้ของเมืองหนึ่งโหมดหนึ่ง ใช้นับสรุปของเมืองที่ไม่ได้เปิดอยู่ */
+    private static final class Known {
+        final HashSet<String> keys = new HashSet<String>();
+        int size;
+        String as;
+
+        Known(CityData c) {
+            for (com.jomyutguide.walker.core.Pt p : c.pts) keys.add(p.key);
+            size = c.pts.length;
+            as = c.fetchedAs;
+        }
+    }
+
+    /** สิ่งที่ตัวซิงก์ขอจากแอป: ของในเครื่อง การเก็บสถานะ การส่งคำขอ และการฝากงานกลับไปทำบนเธรดหน้าจอ */
+    private final class SyncHost implements TickEngine.Host {
+        public void onUi(final Runnable r) {
+            final Runnable safe = new Runnable() {
+                public void run() {
+                    try {
+                        r.run();
+                    } catch (RuntimeException e) {
+                        // การซิงก์ต้องไม่ทำให้แอปล้ม: รอบนี้ทิ้ง รอบหน้ารวมของสองฝั่งใหม่ (ไม่มีอะไรถูกลบ)
+                        sync.forget(false);
+                    }
+                }
+            };
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                safe.run();
+                return;
+            }
+            final CountDownLatch done = new CountDownLatch(1);
+            main.post(new Runnable() {
+                public void run() {
+                    try {
+                        safe.run();
+                    } finally {
+                        done.countDown();
+                    }
+                }
+            });
+            try {
+                done.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        public Collection<String> localDone() {
+            if (walker != null) Store.this.save(walker);
+            List<String> out = new ArrayList<String>();
+            for (CityInfo c : cities()) {
+                for (String k : split(prefs.getString("d:" + c.id, null))) {
+                    String sk = TickSync.toServer(c.id, false, k);
+                    if (sk != null) out.add(sk);
+                }
+                for (String k : split(prefs.getString("d:" + c.id + COL, null))) {
+                    String sk = TickSync.toServer(c.id, true, k);
+                    if (sk != null) out.add(sk);
+                }
+            }
+            return out;
+        }
+
+        public Object prepare(List<String> on, List<String> off) {
+            // เธรดของตัวซิงก์: อ่านข้อมูลเมืองจากเครื่อง (งานที่ช้ากว่า) ทำตรงนี้ ไม่ทำบนเธรดหน้าจอ
+            Map<String, Known> out = new HashMap<String, Known>();
+            List<String> ids = cityIds();
+            HashSet<String> need = new HashSet<String>();
+            for (String k : on) {
+                TickSync.Local l = TickSync.fromServer(k, ids);
+                if (l != null) need.add(l.city);
+            }
+            for (String k : off) {
+                TickSync.Local l = TickSync.fromServer(k, ids);
+                if (l != null) need.add(l.city);
+            }
+            for (String id : need) {
+                CityData c = loadLocal(id);
+                if (c == null) continue;
+                out.put("d:" + id, new Known(c));
+                if (c.col.length > 0) out.put("d:" + id + COL, new Known(c.collectView()));
+            }
+            return out;
+        }
+
+        @SuppressWarnings("unchecked")
+        public void apply(List<String> on, List<String> off, Object prepared) {
+            // ผู้ใช้ปิดซิงก์หรือสลับบัญชีระหว่างที่คำขอยังไม่กลับมา: ไม่เอาคำตอบนั้นมาใช้
+            if (syncMode() != SYNC_ON) return;
+            applyRemote(on, off, (Map<String, Known>) prepared);
+        }
+
+        public void save(String user, long since, String pend) {
+            SharedPreferences.Editor e = syncPrefs.edit().putLong("since", since).putString("p", pend);
+            if (user == null) e.remove("u");
+            else e.putString("u", user);
+            e.apply();
+        }
+
+        public Api.TickResult send(String body) {
+            return api.ticks(body);
+        }
+    }
+
+    /**
+     * เอาของที่เปลี่ยนบนเว็บมาใส่เครื่อง (เธรดหน้าจอ) คีย์ของเว็บถูกแปลงกลับเป็นของแอปแล้วแยกตามเมืองกับโหมด
+     * เมืองที่เปิดอยู่ = แก้ที่ตัวเดินเก็บ หน้าจอกับปุ่มลอยเปลี่ยนตามทันที · เมืองอื่น = แก้รายการที่เก็บไว้กับสรุปของเมืองนั้น
+     * คีย์ที่ไม่ใช่ของเมืองไหนในแอป (เครื่องหมายเควสของหน้าเว็บ) ข้าม แอปไม่ใช้และไม่เคยส่งกลับ
+     */
+    private void applyRemote(List<String> on, List<String> off, Map<String, Known> known) {
+        List<String> ids = cityIds();
+        LinkedHashMap<String, List<String>[]> groups = new LinkedHashMap<String, List<String>[]>();
+        for (int pass = 0; pass < 2; pass++) {
+            for (String k : pass == 0 ? on : off) {
+                TickSync.Local l = TickSync.fromServer(k, ids);
+                if (l == null) continue;
+                String pk = "d:" + l.city + (l.collect ? COL : "");
+                List<String>[] g = groups.get(pk);
+                if (g == null) {
+                    @SuppressWarnings("unchecked")
+                    List<String>[] made = new List[] {new ArrayList<String>(), new ArrayList<String>()};
+                    g = made;
+                    groups.put(pk, g);
+                }
+                g[pass].add(l.key);
+            }
+        }
+        if (groups.isEmpty()) return;
+        Walker w = walker;
+        String open = w == null ? null : "d:" + w.city.id + (w.city.collectMode ? COL : "");
+        SharedPreferences.Editor e = null;
+        boolean any = false, walkerChanged = false;
+        for (Map.Entry<String, List<String>[]> en : groups.entrySet()) {
+            String pk = en.getKey();
+            List<String>[] g = en.getValue();
+            if (pk.equals(open)) {
+                HashMap<String, Integer> idx = new HashMap<String, Integer>(w.size() * 2);
+                for (int i = 0; i < w.size(); i++) idx.put(w.at(i).key, i);
+                HashSet<String> foreign = new HashSet<String>(foreignDone);
+                boolean ch = false;
+                for (String k : g[0]) {
+                    Integer i = idx.get(k);
+                    if (i != null) ch |= w.setDone(i, true);
+                    else if (foreign.add(k)) {
+                        foreignDone.add(k);
+                        ch = true;
+                    }
+                }
+                for (String k : g[1]) {
+                    Integer i = idx.get(k);
+                    if (i != null) ch |= w.setDone(i, false);
+                    else if (foreign.remove(k)) {
+                        foreignDone.remove(k);
+                        ch = true;
+                    }
+                }
+                walkerChanged |= ch;
+                continue;
+            }
+            LinkedHashSet<String> set = new LinkedHashSet<String>(split(prefs.getString(pk, null)));
+            boolean ch = false;
+            for (String k : g[0]) ch |= set.add(k);
+            for (String k : g[1]) ch |= set.remove(k);
+            if (!ch) continue;
+            any = true;
+            if (e == null) e = prefs.edit();
+            e.putString(pk, joinKeys(set));
+            String nk = "n:" + pk.substring(2);
+            Known kn = known == null ? null : known.get(pk);
+            if (kn == null) {
+                e.remove(nk); // ไม่มีข้อมูลเมืองให้นับ: ทิ้งสรุปเก่า หน้าเลือกเมืองใช้ค่าประมาณจนกว่าจะเปิดเมืองนั้น
+            } else {
+                int n = 0;
+                for (String k : set) if (kn.keys.contains(k)) n++;
+                e.putString(nk, n + "/" + kn.size + "/" + kn.as);
+            }
+        }
+        if (e != null) e.apply();
+        if (!any && !walkerChanged) return;
+        citiesDirty = true;
+        applyingRemote = true;
+        try {
+            if (walkerChanged) savedFor = null; // บังคับเขียนรายการเก็บแล้วใหม่ (คีย์ที่อยู่นอกชุดจุดปัจจุบันไม่ทำให้เลขรุ่นของตัวเดินเก็บขยับ)
+            changed();
+        } finally {
+            applyingRemote = false;
+        }
     }
 }

@@ -29,6 +29,7 @@ import android.widget.Toast;
 import com.jomyutguide.walker.core.Api;
 import com.jomyutguide.walker.core.CityData;
 import com.jomyutguide.walker.core.L;
+import com.jomyutguide.walker.core.TickEngine;
 import com.jomyutguide.walker.core.Pt;
 import com.jomyutguide.walker.core.Walker;
 
@@ -53,6 +54,10 @@ public final class MainActivity extends Activity {
     private int screen = CITIES;
     private boolean pendingOverlay;
     private boolean askedNotif;
+    /** ถามเรื่องซิงก์ไปแล้วในรอบที่เปิดแอปนี้ (ปิดหน้าต่างโดยไม่เลือก = ไม่ถามซ้ำจนกว่าจะเปิดแอปใหม่) */
+    private boolean askedSync;
+    /** หน้าเลือกเมืองที่แสดงอยู่ ใช้จำตำแหน่งเลื่อนตอนวาดใหม่เพราะตัวเลขเปลี่ยนจากการซิงก์ */
+    private ScrollView citiesView;
     private String fetching;
     /** หน้าต่างรายละเอียดของจุดที่เปิดทับอยู่ (null = ไม่ได้เปิด) */
     private View detailView;
@@ -89,6 +94,19 @@ public final class MainActivity extends Activity {
         public void run() {
             if (screen == WALK) render();
             else if (screen == LIST) renderList(false);
+            else if (screen == CITIES && store.takeCitiesDirty()) {
+                // ตัวเลขของเมืองเปลี่ยนเพราะของที่ติ๊กไว้จากหน้าเว็บหรือเครื่องอื่น: วาดใหม่ที่ตำแหน่งเลื่อนเดิม
+                final int y = citiesView == null ? 0 : citiesView.getScrollY();
+                showCities();
+                final ScrollView sv = citiesView;
+                if (sv != null && y > 0) {
+                    sv.post(new Runnable() {
+                        public void run() {
+                            sv.scrollTo(0, y);
+                        }
+                    });
+                }
+            }
         }
     };
 
@@ -138,11 +156,14 @@ public final class MainActivity extends Activity {
             pendingOverlay = false;
             if (Settings.canDrawOverlays(this)) startOverlayFlow();
         }
+        store.syncWake();
+        maybeAskSync();
     }
 
     @Override
     protected void onPause() {
         store.unlisten(onChange);
+        store.syncFlush();
         super.onPause();
     }
 
@@ -250,8 +271,10 @@ public final class MainActivity extends Activity {
     // ═════════ หน้าเลือกเมือง ═════════
 
     private void showCities() {
+        store.takeCitiesDirty();
         int pad = Ui.dp(this, 16);
         ScrollView sv = new ScrollView(this);
+        citiesView = sv;
         LinearLayout col = Ui.col(this);
         col.setPadding(pad, pad, pad, pad);
         sv.addView(col, new ScrollView.LayoutParams(MATCH, WRAP));
@@ -1218,7 +1241,8 @@ public final class MainActivity extends Activity {
                 + "8. สลับโหมดได้ที่ปุ่ม จุดปริศนา กับ ของสะสม (จุดเก็บของสะสมประจำแมพ) ความคืบหน้าสองโหมดแยกกัน\n"
                 + "9. ดูหลายจุด แสดงทุกจุดเป็นการ์ด บอกว่าจุดไหนเก็บแล้ว (กรอบเขียว) แตะการ์ดเพื่อไปดูจุดนั้น\n"
                 + "10. เริ่มกลางทางได้ กด เริ่มจากจุดใกล้ตัว แล้วพิมพ์พิกัดที่ตัวละครยืนอยู่\n"
-                + "11. ปุ่มกลมเป็นรูปหีบสีเทาติดกุญแจ = จุดที่เหลือถูกล็อก สำหรับสมาชิกกิลด์ หรือผู้สนับสนุนรายเดือน\n\n"
+                + "11. ปุ่มกลมเป็นรูปหีบสีเทาติดกุญแจ = จุดที่เหลือถูกล็อก สำหรับสมาชิกกิลด์ หรือผู้สนับสนุนรายเดือน\n"
+                + "12. เข้าสู่ระบบแล้วเปิดซิงก์ได้ที่ปุ่ม บัญชี จุดที่ติ๊กในแอปกับในเว็บจะตรงกัน เครื่องหมายเดิมในเครื่องไม่หาย ปิดได้ทุกเมื่อ\n\n"
                 + "สีกรอบ: ทอง หีบ, ฟ้า ปริศนา, แดง มอนสเตอร์, ม่วง ของสะสม, เขียว เก็บแล้ว\n"
                 + "แผนที่ย่อ: วงใหญ่คือจุดเป้าหมาย จุดสีฟ้าอมเขียวคือตำแหน่งล่าสุดของตัวละคร",
                 "1. Tap Open bubble, then switch to the game. A small round button floats on the screen. Drag it anywhere.\n"
@@ -1231,7 +1255,8 @@ public final class MainActivity extends Activity {
                 + "8. Switch modes with Exploration and Collectibles (map collectible pickup spots). Progress is kept separately.\n"
                 + "9. All points shows every point as a card. Green frame = collected. Tap a card to go to that point.\n"
                 + "10. Start mid-route: tap Start near me and type your character's coordinates.\n"
-                + "11. A grey chest with a padlock = the remaining points are locked, for guild members or monthly supporters.\n\n"
+                + "11. A grey chest with a padlock = the remaining points are locked, for guild members or monthly supporters.\n"
+                + "12. Signed in? Turn on sync from the Account button. Marks in the app and on the website then match. Marks already on the device are kept, and you can turn it off any time.\n\n"
                 + "Frame colours: gold chest, blue puzzle, red monster, violet collectible, green collected.\n"
                 + "Mini map: the big ring is the target, the teal dot is your character's last position.",
                 "1. 点 开启悬浮球，然后切换到游戏。屏幕上会出现一个小圆形按钮，可拖到任意位置。\n"
@@ -1244,7 +1269,8 @@ public final class MainActivity extends Activity {
                 + "8. 用 探索点 和 收集品（地图收集品拾取点）按钮切换模式，两种模式的进度分开保存。\n"
                 + "9. 全部点位 以卡片显示所有点，绿色边框为已收集，点卡片前往该点。\n"
                 + "10. 可以从中途开始：点 从附近开始，输入角色所在坐标。\n"
-                + "11. 悬浮球显示带锁的灰色宝箱 = 剩余的点已锁定，仅限帮会成员或月度赞助者。\n\n"
+                + "11. 悬浮球显示带锁的灰色宝箱 = 剩余的点已锁定，仅限帮会成员或月度赞助者。\n"
+                + "12. 登录后可在 账号 按钮中开启同步，应用和网站上的标记会保持一致。设备上已有的标记不会丢失，可随时关闭。\n\n"
                 + "边框颜色：金色宝箱，蓝色谜题，红色怪物，紫色收集品，绿色已收集。\n"
                 + "小地图：大圆圈是目标点，青色圆点是角色最后的位置。");
     }
@@ -1296,8 +1322,14 @@ public final class MainActivity extends Activity {
             return;
         }
         new AlertDialog.Builder(this).setTitle(store.username())
-                .setMessage(L.t("ระดับ", "Level", "等级") + " " + Store.roleLabel(store.role()))
+                .setMessage(L.t("ระดับ", "Level", "等级") + " " + Store.roleLabel(store.role()) + "\n"
+                        + L.t("ซิงก์เครื่องหมายเก็บแล้ว", "Sync collected marks", "同步已收集标记") + ": " + syncStatusText())
                 .setPositiveButton(L.t("ปิด", "Close", "关闭"), null)
+                .setNeutralButton(L.t("ซิงก์", "Sync", "同步"), new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        showSyncMenu();
+                    }
+                })
                 .setNegativeButton(L.t("ออกจากระบบ", "Log out", "退出登录"), new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         store.io(new Runnable() {
@@ -1312,6 +1344,87 @@ public final class MainActivity extends Activity {
                                 });
                             }
                         });
+                    }
+                }).show();
+    }
+
+    // ═════════ ซิงก์เครื่องหมายเก็บแล้วกับบัญชี ═════════
+
+    /** สถานะการซิงก์เป็นข้อความสั้น ๆ สำหรับหน้าบัญชี */
+    private String syncStatusText() {
+        if (store.syncMode() != Store.SYNC_ON) return L.t("ปิดอยู่", "Off", "已关闭");
+        int n = store.syncPending();
+        String wait = n > 0 ? L.f(", รอส่ง %d รายการ", ", %d waiting to send", "，待发送 %d 项", n) : "";
+        if (store.syncBusy()) return L.t("กำลังซิงก์", "Syncing", "正在同步");
+        int err = store.syncError();
+        if (err == TickEngine.AUTH) return L.t("ต้องเข้าสู่ระบบใหม่", "Please sign in again", "请重新登录") + wait;
+        if (err == TickEngine.FULL) return L.t("บัญชีมีเครื่องหมายเกินเพดาน", "The account has too many marks", "账号标记数量已达上限") + wait;
+        if (err == TickEngine.OLD) return L.t("แอปรุ่นนี้เก่าเกินไป กรุณาอัปเดต", "This app version is too old, please update", "应用版本过旧，请更新") + wait;
+        if (err == TickEngine.NET || err == TickEngine.RATE) {
+            return L.t("ต่อเว็บไม่ได้ จะลองใหม่เอง", "Cannot reach the website, will retry", "无法连接网站，将自动重试") + wait;
+        }
+        long last = store.syncLast();
+        if (last == 0) return L.t("เปิดอยู่", "On", "已开启") + wait;
+        String at = new java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(new java.util.Date(last));
+        return L.f("เปิดอยู่ ล่าสุด %s", "On, last synced %s", "已开启，上次同步 %s", at) + wait;
+    }
+
+    /** ล็อกอินอยู่และยังไม่เคยเลือก = ถามครั้งเดียว ไม่เปิดเองโดยที่ผู้ใช้ไม่ได้เลือก (หน้าแนะนำแอปบอกไว้ว่าความคืบหน้าอยู่ในเครื่อง) */
+    private void maybeAskSync() {
+        if (askedSync || !store.loggedIn() || store.syncMode() != Store.SYNC_ASK || isFinishing()) return;
+        askedSync = true;
+        showSyncAsk();
+    }
+
+    private void showSyncAsk() {
+        new AlertDialog.Builder(this).setTitle(L.t("ซิงก์เครื่องหมายเก็บแล้วกับบัญชี", "Sync collected marks with your account", "将已收集标记与账号同步"))
+                .setMessage(L.t(
+                        "เปิดแล้ว จุดที่ติ๊กในแอปกับในเว็บ jomyutguide.com จะตรงกันทุกเครื่องที่ใช้บัญชีนี้\n\n"
+                        + "- เครื่องหมายที่มีอยู่ในเครื่องนี้ไม่หาย จะถูกรวมกับของบนบัญชี\n"
+                        + "- ส่งเฉพาะรหัสของจุดที่ติ๊ก ผูกกับบัญชีของคุณ ไม่มีข้อมูลอื่นของเครื่อง\n"
+                        + "- ปิดได้ทุกเมื่อที่ปุ่ม บัญชี",
+                        "When on, the points you mark in the app and on jomyutguide.com match on every device signed in to this account.\n\n"
+                        + "- Marks already on this device are kept and merged with the account.\n"
+                        + "- Only the codes of the points you marked are sent, tied to your account. Nothing else from the device.\n"
+                        + "- You can turn it off any time from the Account button.",
+                        "开启后，在应用和 jomyutguide.com 网站上标记的点会在登录此账号的所有设备上保持一致。\n\n"
+                        + "- 本设备已有的标记不会丢失，会与账号中的标记合并。\n"
+                        + "- 只发送已标记点的编号，并与你的账号关联，不含设备的其他信息。\n"
+                        + "- 可随时在 账号 按钮中关闭。"))
+                .setPositiveButton(L.t("เปิดซิงก์", "Turn on sync", "开启同步"), new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        store.setSyncMode(Store.SYNC_ON);
+                        toast(L.t("เปิดซิงก์แล้ว กำลังรวมเครื่องหมายกับบัญชี", "Sync is on, merging marks with your account", "已开启同步，正在与账号合并标记"));
+                    }
+                })
+                .setNegativeButton(L.t("ไม่ใช้", "Not now", "暂不使用"), new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        store.setSyncMode(Store.SYNC_OFF);
+                    }
+                }).show();
+    }
+
+    private void showSyncMenu() {
+        if (!store.loggedIn()) return;
+        if (store.syncMode() != Store.SYNC_ON) {
+            showSyncAsk();
+            return;
+        }
+        final String[] items = {
+            L.t("ซิงก์ตอนนี้", "Sync now", "立即同步"),
+            L.t("ปิดซิงก์บนเครื่องนี้", "Turn off sync on this device", "在此设备上关闭同步"),
+        };
+        new AlertDialog.Builder(this).setTitle(L.t("ซิงก์เครื่องหมายเก็บแล้ว", "Sync collected marks", "同步已收集标记") + ": " + syncStatusText())
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        if (which == 0) {
+                            store.syncNow();
+                            toast(L.t("กำลังซิงก์", "Syncing", "正在同步"));
+                        } else {
+                            store.setSyncMode(Store.SYNC_OFF);
+                            toast(L.t("ปิดซิงก์แล้ว เครื่องหมายในเครื่องนี้ยังอยู่ครบ", "Sync is off, the marks on this device are all kept",
+                                    "已关闭同步，本设备上的标记全部保留"));
+                        }
                     }
                 }).show();
     }
@@ -1367,6 +1480,8 @@ public final class MainActivity extends Activity {
                                             if (d.isShowing()) d.dismiss();
                                             toast(L.f("เข้าสู่ระบบแล้ว ระดับ %s", "Logged in, level %s", "已登录，等级 %s", Store.roleLabel(r.role)));
                                             afterAuthChange();
+                                            askedSync = false;
+                                            maybeAskSync();
                                         } else if (r.state == Api.LoginResult.NEED_CODE) {
                                             pass.setText("");
                                             user.setVisibility(View.GONE);

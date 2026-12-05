@@ -36,6 +36,7 @@ public final class CoreTest {
         PrintStream out = new PrintStream(System.out, true, "UTF-8");
         if (a[0].equals("unit")) {
             unit();
+            tickUnit();
             out.println("UNIT ok " + checks);
         } else if (a[0].equals("dump")) {
             String json = new String(SeedTool.readAll(new FileInputStream(new File(a[1]))), Charset.forName("UTF-8"));
@@ -56,6 +57,11 @@ public final class CoreTest {
         } else if (a[0].equals("appdoor")) {
             appDoor(a[1], java.util.Base64.getDecoder().decode(a[2]), a[3]);
             out.println("แอปเซ็นแล้วเว็บรับ " + checks + " ข้อ");
+        } else if (a[0].equals("ticks")) {
+            ticksHttp(a[1], a[2].equals("-") ? null : java.util.Base64.getDecoder().decode(a[2]), a[3].equals("door"));
+            out.println("ซิงก์ผ่านเครือข่าย " + checks + " ข้อ");
+        } else if (a[0].equals("tickbench")) {
+            out.println(tickBench());
         } else if (a[0].equals("appfallback")) {
             Api f = new Api(a[1]);
             f.appKey = java.util.Base64.getDecoder().decode(a[2]);
@@ -519,5 +525,378 @@ public final class CoreTest {
         int n = 0;
         for (Pt p : c.pts) if (!p.key.startsWith("gp-")) n++;
         return n;
+    }
+
+    // ═════════ ซิงก์เครื่องหมายเก็บแล้วกับบัญชี (TickSync + TickEngine) ═════════
+
+    /** เว็บจำลอง: ทำตัวเหมือน syncTicks() ของเว็บ (รอบเพิ่มเมื่อคำขอมีการเปลี่ยน แถวที่ค่าไม่เปลี่ยนรอบไม่ขยับ) */
+    private static final class FakeWeb {
+        final java.util.LinkedHashMap<String, long[]> rows = new java.util.LinkedHashMap<String, long[]>();
+        long rev;
+        int calls;
+        /** รหัสที่จะตอบแทนการทำงานจริง (0 = ทำงานปกติ · -1 = ต่อไม่ได้) */
+        int force;
+        /** เนื้อคำตอบที่จะส่งแทนของจริง */
+        String raw;
+
+        Api.TickResult handle(String body) {
+            calls++;
+            Api.TickResult r = new Api.TickResult();
+            if (force == -1) return r;
+            if (force != 0) {
+                r.status = force;
+                return r;
+            }
+            r.status = 200;
+            if (raw != null) {
+                r.body = raw;
+                return r;
+            }
+            Object j = MiniJson.parse(body);
+            long since = (long) MiniJson.num(MiniJson.get(j, "since"), 0);
+            List<Object> on = MiniJson.arr(MiniJson.get(j, "on")), off = MiniJson.arr(MiniJson.get(j, "off"));
+            if (on.size() + off.size() > 1500) {
+                r.status = 413;
+                return r;
+            }
+            if (!on.isEmpty() || !off.isEmpty()) {
+                rev++;
+                for (Object k : on) put((String) k, 1);
+                for (Object k : off) put((String) k, 0);
+            }
+            StringBuilder a = new StringBuilder(), b = new StringBuilder();
+            for (Map.Entry<String, long[]> e : rows.entrySet()) {
+                long[] v = e.getValue();
+                if (since <= 0 ? v[0] != 1 : v[1] <= since) continue;
+                StringBuilder t = v[0] == 1 ? a : b;
+                if (t.length() > 0) t.append(',');
+                t.append(MiniJson.quote(e.getKey()));
+            }
+            r.body = "{\"rev\":" + rev + ",\"full\":" + (since <= 0) + ",\"on\":[" + a + "],\"off\":[" + b + "]}";
+            return r;
+        }
+
+        private void put(String k, long st) {
+            long[] v = rows.get(k);
+            if (v == null) rows.put(k, new long[] {st, rev});
+            else {
+                if (v[0] != st) v[1] = rev;
+                v[0] = st;
+            }
+        }
+
+        java.util.TreeSet<String> onKeys() {
+            java.util.TreeSet<String> out = new java.util.TreeSet<String>();
+            for (Map.Entry<String, long[]> e : rows.entrySet()) if (e.getValue()[0] == 1) out.add(e.getKey());
+            return out;
+        }
+    }
+
+    /** เครื่องจำลอง: ของในเครื่องเป็นชุดคีย์รูปของเว็บ ทุกงานทำบนเธรดเดียว (ของจริงคือ Store ของแอป) */
+    private static final class FakeDevice implements TickEngine.Host {
+        final java.util.TreeSet<String> done = new java.util.TreeSet<String>();
+        FakeWeb web;
+        /** มีค่า = ส่งผ่านเครือข่ายจริงด้วยตัวนี้ แทนเว็บจำลองในหน่วยความจำ */
+        Api api;
+        TickEngine engine;
+        String savedUser, savedPend = "";
+        long savedSince;
+        /** งานที่ผู้ใช้ทำระหว่างที่คำขอยังไม่กลับมา (ทำครั้งเดียว) */
+        Runnable midFlight;
+        int applied;
+
+        FakeDevice(FakeWeb web, String... keys) {
+            this.web = web;
+            done.addAll(Arrays.asList(keys));
+            engine = new TickEngine(this, null, 0, null);
+        }
+
+        void tick(String k, boolean on) {
+            if (on) done.add(k);
+            else done.remove(k);
+            engine.queue(k, on);
+            savedPend = engine.pendText();
+        }
+
+        /** ปิดแอปแล้วเปิดใหม่: ตัวซิงก์ถูกสร้างจากสถานะที่เก็บลงเครื่อง */
+        void restart() {
+            engine = new TickEngine(this, savedUser, savedSince, savedPend);
+        }
+
+        public void onUi(Runnable r) {
+            r.run();
+        }
+
+        public java.util.Collection<String> localDone() {
+            return new ArrayList<String>(done);
+        }
+
+        public Object prepare(List<String> on, List<String> off) {
+            return "เตรียมแล้ว";
+        }
+
+        public void apply(List<String> on, List<String> off, Object prepared) {
+            ok("เตรียมแล้ว".equals(prepared), "ของที่เตรียมไว้ถูกส่งต่อให้ตอนเอาคำตอบมาใช้");
+            done.addAll(on);
+            done.removeAll(off);
+            applied++;
+        }
+
+        public void save(String user, long since, String pend) {
+            savedUser = user;
+            savedSince = since;
+            savedPend = pend;
+        }
+
+        public Api.TickResult send(String body) {
+            Api.TickResult r = api != null ? api.ticks(body) : web.handle(body);
+            if (midFlight != null) {
+                Runnable m = midFlight;
+                midFlight = null;
+                m.run();
+            }
+            return r;
+        }
+    }
+
+    private static java.util.TreeSet<String> set(String... keys) {
+        return new java.util.TreeSet<String>(Arrays.asList(keys));
+    }
+
+    private static void tickUnit() {
+        // ── รูปคีย์ กับการแปลงคีย์ของแอปเป็นของเว็บและกลับ ──
+        ok(TickSync.valid("hangzhou-gp-12") && TickSync.valid("a") && TickSync.valid("9x"), "คีย์รูปถูก");
+        ok(!TickSync.valid(null) && !TickSync.valid("") && !TickSync.valid("-x") && !TickSync.valid("Abc") && !TickSync.valid("a b") && !TickSync.valid("@lock"), "คีย์รูปผิด");
+        StringBuilder longKey = new StringBuilder();
+        for (int i = 0; i < 65; i++) longKey.append('a');
+        ok(!TickSync.valid(longKey.toString()) && TickSync.valid(longKey.substring(1)), "คีย์ยาวได้ 64 ตัว");
+        eq(TickSync.toServer("hangzhou", false, "gp-12"), "hangzhou-gp-12", "จุดสำรวจเป็นคีย์ของเว็บ");
+        eq(TickSync.toServer("hangzhou", false, "xihu-bridge"), "hangzhou-xihu-bridge", "จุดที่มีวิธีทำเป็นคีย์ของเว็บ");
+        eq(TickSync.toServer("hangzhou", true, "col-7"), "hangzhou-collect-7", "ของสะสมเป็นคีย์ของเว็บ");
+        eq(TickSync.toServer("hangzhou", true, "gp-1"), null, "คีย์โหมดของสะสมที่รูปไม่ใช่ ไม่ถูกส่ง");
+        eq(TickSync.toServer("hangzhou", false, Walker.LOCK_KEY), null, "ช่องล็อกไม่ถูกส่ง");
+        List<String> ids = Arrays.asList("kunlun", "hangzhou", "kunlun-ice");
+        TickSync.Local l = TickSync.fromServer("hangzhou-gp-12", ids);
+        ok(l != null && l.city.equals("hangzhou") && !l.collect && l.key.equals("gp-12"), "คีย์ของเว็บกลับเป็นจุดสำรวจของแอป");
+        l = TickSync.fromServer("hangzhou-collect-7", ids);
+        ok(l != null && l.city.equals("hangzhou") && l.collect && l.key.equals("col-7"), "คีย์ของเว็บกลับเป็นของสะสมของแอป");
+        l = TickSync.fromServer("kunlun-ice-gp-3", ids);
+        ok(l != null && l.city.equals("kunlun-ice") && l.key.equals("gp-3"), "เมืองที่ชื่อขึ้นต้นเหมือนกัน เลือกชื่อที่ยาวกว่า");
+        ok(TickSync.fromServer("quest-abc", ids) == null && TickSync.fromServer("hangzhou", ids) == null && TickSync.fromServer("hangzhou-", ids) == null, "คีย์ที่ไม่ใช่ของเมืองในแอป ข้าม");
+        for (String id : ids) {
+            for (String k : new String[] {"gp-1", "gp-999", "some-detail-id"}) {
+                TickSync.Local back = TickSync.fromServer(TickSync.toServer(id, false, k), ids);
+                ok(back != null && back.city.equals(id) && !back.collect && back.key.equals(k), "ไปกลับได้คีย์เดิม " + id + " " + k);
+            }
+            TickSync.Local back = TickSync.fromServer(TickSync.toServer(id, true, "col-12"), ids);
+            ok(back != null && back.city.equals(id) && back.collect && back.key.equals("col-12"), "ของสะสมไปกลับได้คีย์เดิม " + id);
+        }
+
+        // ── คิว ──
+        java.util.LinkedHashMap<String, Boolean> q = TickSync.split("+a-1\n-b-2\n?c\n+BAD\n+c-3");
+        eq(q.toString(), "{a-1=true, b-2=false, c-3=true}", "อ่านคิวจากข้อความ ทิ้งบรรทัดเสีย");
+        eq(TickSync.split(TickSync.join(q)).toString(), q.toString(), "คิวเก็บแล้วอ่านกลับได้เท่าเดิม");
+        java.util.LinkedHashMap<String, Boolean> p = TickSync.split("-a\n+b\n-c");
+        TickSync.planFirst(p, true, Arrays.asList("c", "d"));
+        eq(p.toString(), "{a=false, c=true, d=true}", "ซิงก์ครั้งแรกบัญชีเดิม: รายการเอาออกที่ค้างยังอยู่ ของในเครื่องส่งขึ้นหมด");
+        p = TickSync.split("-a\n+b\n-c");
+        TickSync.planFirst(p, false, Arrays.asList("c", "d"));
+        eq(p.toString(), "{c=true, d=true}", "ซิงก์ครั้งแรกบัญชีอื่น: คิวของบัญชีก่อนทิ้ง");
+
+        // ① เครื่องหมายที่มีอยู่ก่อนมีระบบนี้ ไม่หาย และถูกส่งขึ้นครบ
+        FakeWeb web = new FakeWeb();
+        FakeDevice a = new FakeDevice(web, "hangzhou-gp-1", "hangzhou-gp-2", "bianjing-collect-3");
+        eq(a.engine.run("u1"), TickEngine.OK, "ซิงก์ครั้งแรกสำเร็จ");
+        eq(a.done, set("hangzhou-gp-1", "hangzhou-gp-2", "bianjing-collect-3"), "① ของเดิมในเครื่องยังอยู่ครบ");
+        eq(web.onKeys(), a.done, "① ของเดิมถูกส่งขึ้นเว็บครบ");
+        ok(a.engine.pending() == 0 && a.savedSince == web.rev && "u1".equals(a.savedUser) && a.savedPend.isEmpty(), "① คิวว่าง จำรอบล่าสุดและบัญชีลงเครื่อง");
+
+        // ② อีกเครื่องมีของตัวเอง: ได้ของรวมกัน ไม่มีฝั่งไหนหาย
+        FakeDevice b = new FakeDevice(web, "hangzhou-gp-2", "bianjing-collect-7");
+        eq(b.engine.run("u1"), TickEngine.OK, "เครื่องที่สองซิงก์");
+        eq(a.engine.run("u1"), TickEngine.OK, "เครื่องแรกซิงก์อีกรอบ");
+        java.util.TreeSet<String> all = set("hangzhou-gp-1", "hangzhou-gp-2", "bianjing-collect-3", "bianjing-collect-7");
+        ok(a.done.equals(all) && b.done.equals(all) && web.onKeys().equals(all), "② สองเครื่องได้ของรวมกัน");
+
+        // ③ เอาออกเครื่องหนึ่ง อีกเครื่องลบตามเฉพาะคีย์นั้น
+        a.tick("hangzhou-gp-1", false);
+        a.engine.run("u1");
+        b.engine.run("u1");
+        ok(!b.done.contains("hangzhou-gp-1") && b.done.size() == 3 && !web.onKeys().contains("hangzhou-gp-1"), "③ อีกเครื่องลบตามเฉพาะคีย์ที่ถูกเอาออก");
+
+        // ④ กดระหว่างรอคำตอบ: สิ่งที่ผู้ใช้เพิ่งกดชนะคำตอบของเว็บ และถูกส่งตามไปในรอบเดียวกัน
+        final FakeDevice bb = b;
+        b.tick("hangzhou-gp-9", true);
+        b.midFlight = new Runnable() {
+            public void run() {
+                bb.tick("hangzhou-gp-9", false);
+            }
+        };
+        eq(b.engine.run("u1"), TickEngine.OK, "ซิงก์โดยมีการกดแทรก");
+        ok(!b.done.contains("hangzhou-gp-9") && !web.onKeys().contains("hangzhou-gp-9") && b.engine.pending() == 0, "④ ติ๊กแล้วเอาออกระหว่างรอ: ไม่เด้งกลับ เว็บได้ค่าสุดท้าย");
+        a.tick("hangzhou-gp-2", false);
+        a.engine.run("u1");
+        b.midFlight = new Runnable() {
+            public void run() {
+                // ระหว่างที่คำตอบ (ซึ่งบอกให้ลบคีย์นี้) ยังเดินทางมา ผู้ใช้เครื่องนี้กดเอาออกแล้วติ๊กใหม่
+                bb.tick("hangzhou-gp-2", false);
+                bb.tick("hangzhou-gp-2", true);
+            }
+        };
+        eq(b.engine.run("u1"), TickEngine.OK, "ซิงก์โดยมีการติ๊กกลับแทรก");
+        a.engine.run("u1");
+        ok(b.done.contains("hangzhou-gp-2") && a.done.contains("hangzhou-gp-2") && web.onKeys().contains("hangzhou-gp-2"), "④ ติ๊กกลับระหว่างรอ: ไม่ถูกคำตอบลบทิ้ง");
+
+        // ⑤ ติ๊กแล้วปิดแอปก่อนส่ง: คิวอยู่ในเครื่อง เปิดใหม่ส่งต่อ
+        b.tick("kunlun-gp-5", true);
+        b.restart();
+        eq(b.engine.pending(), 1, "⑤ คิวรอดการปิดแอป");
+        b.engine.run("u1");
+        ok(web.onKeys().contains("kunlun-gp-5") && b.engine.pending() == 0, "⑤ เปิดใหม่แล้วส่งต่อ");
+
+        // ⑥ ส่งซ้ำโดยไม่มีอะไรเปลี่ยน: รอบของเว็บไม่ขยับ ของในเครื่องไม่ถูกแตะ
+        a.engine.run("u1");
+        long revBefore = web.rev;
+        int appliedBefore = a.applied;
+        a.engine.run("u1");
+        a.engine.run("u1");
+        ok(web.rev == revBefore && a.applied == appliedBefore, "⑥ ซิงก์ซ้ำไม่มีผลข้างเคียง");
+
+        // ⑦ ต่อเว็บไม่ได้หรือเว็บตอบผิด: ของในเครื่องกับคิวไม่ถูกแตะ
+        java.util.TreeSet<String> keep = new java.util.TreeSet<String>(a.done);
+        a.tick("kunlun-gp-8", true);
+        keep.add("kunlun-gp-8");
+        int[][] cases = {{-1, TickEngine.NET}, {500, TickEngine.NET}, {404, TickEngine.NET}, {401, TickEngine.AUTH}, {429, TickEngine.RATE}, {413, TickEngine.FULL}, {426, TickEngine.OLD}};
+        for (int[] c : cases) {
+            web.force = c[0];
+            eq(a.engine.run("u1"), c[1], "⑦ เว็บตอบ " + c[0]);
+            ok(a.done.equals(keep) && a.engine.pending() == 1, "⑦ ของในเครื่องกับคิวไม่ถูกแตะเมื่อเว็บตอบ " + c[0]);
+        }
+        web.force = 0;
+        for (String rawBody : new String[] {"ไม่ใช่ JSON", "{\"x\":1}", ""}) {
+            web.raw = rawBody;
+            eq(a.engine.run("u1"), TickEngine.NET, "⑦ เนื้อคำตอบผิดรูป");
+            ok(a.done.equals(keep) && a.engine.pending() == 1, "⑦ คำตอบผิดรูปไม่แตะของในเครื่อง");
+        }
+        web.raw = null;
+        eq(a.engine.run("u1"), TickEngine.OK, "กลับมาต่อได้แล้วส่งต่อ");
+        ok(web.onKeys().contains("kunlun-gp-8") && a.engine.pending() == 0, "⑦ คิวที่ค้างถูกส่งเมื่อต่อได้");
+
+        // ⑧ ข้อมูลฝั่งเว็บถูกล้าง: เครื่องส่งของขึ้นใหม่ ไม่ลบของตัวเอง
+        keep = new java.util.TreeSet<String>(a.done);
+        web.rows.clear();
+        web.rev = 0;
+        eq(a.engine.run("u1"), TickEngine.OK, "ซิงก์หลังเว็บถูกล้าง");
+        ok(a.done.equals(keep) && web.onKeys().equals(keep), "⑧ เว็บถูกล้างแล้วของในเครื่องยังอยู่และถูกส่งขึ้นใหม่");
+
+        // ⑨ สลับบัญชี: คิวเอาออกของบัญชีก่อนไม่ถูกส่งไปบัญชีใหม่ ของในเครื่องรวมกับบัญชีใหม่
+        FakeWeb web2 = new FakeWeb();
+        web2.handle("{\"since\":0,\"on\":[\"yanyun-gp-1\"],\"off\":[]}");
+        a.tick("kunlun-gp-8", false);
+        keep = new java.util.TreeSet<String>(a.done);
+        a.web = web2;
+        eq(a.engine.run("u2"), TickEngine.OK, "ซิงก์กับบัญชีใหม่");
+        keep.add("yanyun-gp-1");
+        ok(a.done.equals(keep) && web2.onKeys().equals(keep) && "u2".equals(a.savedUser), "⑨ บัญชีใหม่ได้ของรวม ไม่มีอะไรถูกลบ");
+        ok(!web2.rows.containsKey("kunlun-gp-8"), "⑨ รายการเอาออกของบัญชีก่อนไม่ถูกส่งไปบัญชีใหม่");
+
+        // ⑩ ชุดใหญ่ถูกแบ่งส่ง ไม่เกินเพดานต่อคำขอของเว็บ
+        FakeWeb big = new FakeWeb();
+        String[] many = new String[2500];
+        for (int i = 0; i < many.length; i++) many[i] = "hangzhou-gp-" + i;
+        FakeDevice d = new FakeDevice(big, many);
+        eq(d.engine.run("u1"), TickEngine.OK, "ซิงก์ชุดใหญ่");
+        ok(big.calls == 3 && big.onKeys().size() == 2500 && d.done.size() == 2500 && d.engine.pending() == 0, "⑩ 2,500 คีย์ส่ง 3 คำขอ ครบ");
+
+        // ⑪ ปิดแล้วเปิดซิงก์ใหม่ (ลืมบัญชี ทิ้งคิว): รวมใหม่ ไม่มีอะไรหาย
+        d.tick("hangzhou-gp-0", false);
+        d.engine.forget(true);
+        eq(d.engine.pending(), 0, "ทิ้งคิวตอนปิดซิงก์");
+        eq(d.engine.run("u1"), TickEngine.OK, "เปิดซิงก์ใหม่");
+        ok(d.done.size() == 2500 && big.onKeys().size() == 2500, "⑪ เปิดซิงก์ใหม่ได้ของรวม");
+        ok(!d.engine.queue("BAD KEY", true) && !d.engine.queue(null, true) && d.engine.pending() == 0, "คีย์รูปผิดไม่เข้าคิว");
+        eq(d.engine.run(null), TickEngine.AUTH, "ไม่มีบัญชี ไม่ซิงก์");
+    }
+
+    /**
+     * งานที่รุ่น 1.7.0 เพิ่มเข้าไปในเส้นทางบันทึกตอนเปิดซิงก์ ต่อการติ๊ก 1 ครั้ง (ลำดับเดียวกับ Store.queueDiff)
+     * เทียบรายการเดิมกับใหม่ของเมืองที่เก็บแล้ว 300 จุด จดลงคิว แล้วทำข้อความคิวไว้เก็บลงเครื่อง
+     * วัดบนคอม ใช้ดูขนาดของงาน (ระดับไมโครวินาที) ไม่ใช่ตัวเลขของมือถือ
+     */
+    private static String tickBench() {
+        FakeDevice d = new FakeDevice(new FakeWeb());
+        List<String> keys = new ArrayList<String>();
+        for (int i = 0; i < 600; i++) keys.add("gp-" + i);
+        long best = Long.MAX_VALUE;
+        for (int round = 0; round < 30; round++) {
+            long t = System.nanoTime();
+            for (int i = 0; i < 200; i++) {
+                List<String> old = keys.subList(0, 300 + (i % 2));
+                List<String> now = keys.subList(0, 300 + ((i + 1) % 2));
+                java.util.HashSet<String> a = new java.util.HashSet<String>(old), b = new java.util.HashSet<String>(now);
+                for (String k : now) if (!a.contains(k)) d.engine.queue(TickSync.toServer("hangzhou", false, k), true);
+                for (String k : old) if (!b.contains(k)) d.engine.queue(TickSync.toServer("hangzhou", false, k), false);
+                d.engine.pendText();
+            }
+            best = Math.min(best, (System.nanoTime() - t) / 200);
+        }
+        return "งานที่เพิ่มต่อการติ๊ก 1 ครั้งตอนเปิดซิงก์ (เมืองที่เก็บแล้ว 300 จุด) " + (best / 1000) + " ไมโครวินาทีบนคอม";
+    }
+
+    /** ซิงก์ผ่านเครือข่ายจริงกับเซิร์ฟเวอร์จำลอง: door = เว็บมีประตูของแอป (ต้องเซ็นคำขอ) */
+    private static void ticksHttp(String base, byte[] key, boolean door) throws Exception {
+        Api a = new Api(base);
+        a.appKey = key;
+        a.appVersion = 2;
+        String empty = "{\"since\":0,\"on\":[],\"off\":[]}";
+        eq(a.ticks(empty).status, 401, "ไม่ล็อกอิน ซิงก์ไม่ได้");
+        eq(a.login("guildy", "pw1 \"x\"").state, Api.LoginResult.OK, "ล็อกอิน");
+        Api.TickResult r = a.ticks("{\"since\":0,\"on\":[\"hangzhou-gp-1\",\"BAD KEY\"],\"off\":[]}");
+        eq(r.status, 200, "ล็อกอินแล้วซิงก์ได้");
+        TickSync.Delta dl = TickSync.parse(r.body);
+        ok(dl != null && dl.full && dl.rev == 1 && dl.on.size() == 1 && dl.on.get(0).equals("hangzhou-gp-1"), "เว็บรับคีย์รูปถูก ทิ้งคีย์รูปผิด ตอบชุดเต็ม");
+
+        // สองเครื่อง บัญชีเดียวกัน ผ่านเครือข่ายจริง
+        Api b = new Api(base);
+        b.appKey = key;
+        b.appVersion = 2;
+        b.session = a.session;
+        FakeDevice da = new FakeDevice(null, "hangzhou-gp-1", "hangzhou-gp-2");
+        da.api = a;
+        FakeDevice db = new FakeDevice(null, "hangzhou-collect-4");
+        db.api = b;
+        eq(da.engine.run("guildy"), TickEngine.OK, "เครื่องแรกซิงก์ผ่านเครือข่าย");
+        eq(db.engine.run("guildy"), TickEngine.OK, "เครื่องที่สองซิงก์ผ่านเครือข่าย");
+        eq(da.engine.run("guildy"), TickEngine.OK, "เครื่องแรกรับของเครื่องที่สอง");
+        java.util.TreeSet<String> all = set("hangzhou-gp-1", "hangzhou-gp-2", "hangzhou-collect-4");
+        ok(da.done.equals(all) && db.done.equals(all), "สองเครื่องได้ของรวมกันผ่านเครือข่าย");
+        da.tick("hangzhou-gp-2", false);
+        da.engine.run("guildy");
+        db.engine.run("guildy");
+        ok(!db.done.contains("hangzhou-gp-2") && db.done.size() == 2, "เอาออกแล้วอีกเครื่องลบตามผ่านเครือข่าย");
+
+        if (key != null && door) {
+            // นาฬิกาของเครื่องเพี้ยน 20 นาที: ครั้งแรกโดนปฏิเสธ แล้วปรับตามเวลาเซิร์ฟเวอร์เอง
+            a.clockOffset = 20L * 60 * 1000;
+            eq(a.ticks("{\"since\":1,\"on\":[],\"off\":[]}").status, 200, "นาฬิกาเพี้ยนแล้วแก้เองได้");
+            ok(Math.abs(a.clockOffset) < 60000, "ส่วนต่างเวลาถูกปรับกลับ");
+            // กุญแจผิด (แอปที่ build เองหรือถูกเซ็นใหม่) ซิงก์ผ่านประตูของแอปไม่ได้ และต้องไม่แอบไปใช้ทางของเว็บ
+            Api bad = new Api(base);
+            bad.appKey = new byte[32];
+            bad.appVersion = 2;
+            bad.session = a.session;
+            eq(bad.ticks(empty).status, 401, "กุญแจผิดถูกปฏิเสธ");
+            Api old = new Api(base);
+            old.appKey = key;
+            old.appVersion = 1;
+            old.session = a.session;
+            eq(old.ticks(empty).status, 426, "แอปรุ่นเก่ากว่าที่เว็บรับ");
+            FakeDevice dx = new FakeDevice(null, "hangzhou-gp-77");
+            dx.api = old;
+            eq(dx.engine.run("guildy"), TickEngine.OLD, "ตัวซิงก์บอกว่าแอปเก่าเกิน");
+            ok(dx.done.contains("hangzhou-gp-77") && dx.engine.pending() == 1, "แอปเก่าเกิน: ของในเครื่องกับคิวยังอยู่");
+        }
+        a.logout();
+        eq(a.ticks(empty).status, 401, "ออกจากระบบแล้วซิงก์ไม่ได้");
     }
 }

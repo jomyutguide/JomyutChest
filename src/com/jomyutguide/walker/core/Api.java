@@ -57,6 +57,13 @@ public final class Api {
         public String role;
     }
 
+    /** คำตอบของการซิงก์เครื่องหมายเก็บแล้ว */
+    public static final class TickResult {
+        /** รหัสคำตอบของเว็บ (0 = ต่อเว็บไม่ได้) */
+        public int status;
+        public String body;
+    }
+
     private static final class Resp {
         int status;
         String body;
@@ -168,12 +175,48 @@ public final class Api {
     }
 
     private Resp signed(String path, String query) {
+        return signed("GET", path, query, null);
+    }
+
+    private Resp signed(String method, String path, String query, String jsonBody) {
         long ts = System.currentTimeMillis() + clockOffset;
         String nonce = Signer.nonce();
-        String sig = Signer.sign(appKey, "GET", path, ts, nonce, session);
-        return call("GET", path + query, null, sessionCookie(), new String[] {
+        String sig = Signer.sign(appKey, method, path, ts, nonce, session);
+        return call(method, path + query, jsonBody, sessionCookie(), new String[] {
             "x-jmg-app", String.valueOf(appVersion), "x-jmg-ts", String.valueOf(ts), "x-jmg-nonce", nonce, "x-jmg-sig", sig,
         });
+    }
+
+    /**
+     * ซิงก์เครื่องหมายเก็บแล้วกับบัญชี (ต้องล็อกอิน) ส่ง { since, on, off } รับ { rev, full, on, off } กติกาอยู่ที่ TickSync
+     *
+     * ทางหลัก = ประตูของแอป `/api/app/ticks` ที่ต้องเซ็นคำขอ ทางสำรอง = `/api/ticks` ของหน้าเว็บ (เหตุผลเดียวกับ city())
+     * ส่งเฉพาะรหัสของจุดที่ติ๊ก ไม่มีพิกัด ไม่มีข้อมูลของเครื่อง · ส่งซ้ำได้ไม่มีผลข้างเคียง (เว็บรับค่าเดิมซ้ำแล้วไม่ถือว่าเปลี่ยน)
+     */
+    public TickResult ticks(String jsonBody) {
+        TickResult out = new TickResult();
+        Resp rp;
+        if (appKey != null && appKey.length > 0) {
+            String path = "/api/app/ticks";
+            rp = signed("POST", path, "", jsonBody);
+            if (rp == null) return out;
+            if (rp.appDoor && rp.status != 503) {
+                if (rp.status == 401 && rp.serverTime > 0 && Math.abs(rp.serverTime - (System.currentTimeMillis() + clockOffset)) > 60000) {
+                    // นาฬิกาของเครื่องเพี้ยน ปรับตามเวลาของเซิร์ฟเวอร์แล้วลองอีกครั้งเดียว
+                    clockOffset = rp.serverTime - System.currentTimeMillis();
+                    rp = signed("POST", path, "", jsonBody);
+                    if (rp == null) return out;
+                }
+                out.status = rp.status;
+                out.body = rp.body;
+                return out;
+            }
+        }
+        rp = call("POST", "/api/ticks", jsonBody, sessionCookie(), null);
+        if (rp == null) return out;
+        out.status = rp.status;
+        out.body = rp.body;
+        return out;
     }
 
     public void logout() {
