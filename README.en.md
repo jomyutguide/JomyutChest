@@ -7,7 +7,7 @@ A small round button floats over the game and shows the coordinates of the next 
 
 This source is public so that anyone can check what the app does with your device and your account.
 
-Current version 1.7.0
+Current version 1.7.1
 
 ## Download
 
